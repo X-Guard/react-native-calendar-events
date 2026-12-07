@@ -330,6 +330,9 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
         }
         if (calendarQuery.length() > 0) {
             selection += calendarQuery + ")";
+        } else if (calendars.size() > 0) {
+            // Ids were requested but none is valid: do not widen the query to all calendars.
+            return new WritableNativeArray();
         }
 
         selection += ")";
