@@ -877,16 +877,25 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
     //region Availability
     private WritableNativeArray calendarAllowedAvailabilitiesFromDBString(String dbString) {
         WritableNativeArray availabilitiesStrings = new WritableNativeArray();
+        // The column is written by whichever sync adapter owns the calendar. Some (notably Samsung)
+        // store the constant name ("AVAILABILITY_BUSY") instead of its number, and it can be null.
+        if (dbString == null) return availabilitiesStrings;
         for(String availabilityId: dbString.split(",")) {
-            switch(Integer.parseInt(availabilityId)) {
-                case CalendarContract.Events.AVAILABILITY_BUSY:
+            switch(availabilityId.trim()) {
+                case "0":
+                case "AVAILABILITY_BUSY":
                     availabilitiesStrings.pushString("busy");
                     break;
-                case CalendarContract.Events.AVAILABILITY_FREE:
+                case "1":
+                case "AVAILABILITY_FREE":
                     availabilitiesStrings.pushString("free");
                     break;
-                case CalendarContract.Events.AVAILABILITY_TENTATIVE:
+                case "2":
+                case "AVAILABILITY_TENTATIVE":
                     availabilitiesStrings.pushString("tentative");
+                    break;
+                default:
+                    // unknown values are ignored instead of crashing the app
                     break;
             }
         }
