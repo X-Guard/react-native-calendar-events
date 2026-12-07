@@ -316,17 +316,23 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
                 "(" + CalendarContract.Instances.VISIBLE + " = 1) " +
                 "AND (" + CalendarContract.Instances.STATUS + " IS NOT " + CalendarContract.Events.STATUS_CANCELED + ") ";
         Log.d(TAG, "findevents calendar size:" + calendars.size());
-        if (calendars.size() > 0) {
-            String calendarQuery = "AND (";
-            for (int i = 0; i < calendars.size(); i++) {
-                Log.d(TAG, "calendar:" + CalendarContract.Instances.CALENDAR_ID + " string:" +calendars.getString(i));
-                calendarQuery += CalendarContract.Instances.CALENDAR_ID + " = " + calendars.getString(i);
-                if (i != calendars.size() - 1) {
-                    calendarQuery += " OR ";
-                }
+        // Only numeric ids go into the query: an empty/invalid id produced "calendar_id = )" (SQLiteException).
+        StringBuilder calendarQuery = new StringBuilder();
+        for (int i = 0; i < calendars.size(); i++) {
+            String calendarId = calendars.getString(i);
+            Log.d(TAG, "calendar:" + CalendarContract.Instances.CALENDAR_ID + " string:" + calendarId);
+            if (calendarId == null || !calendarId.matches("\\d+")) {
+                Log.w(TAG, "Skipping invalid Android calendar id: " + calendarId);
+                continue;
             }
-            calendarQuery += ")";
-            selection += calendarQuery;
+            calendarQuery.append(calendarQuery.length() > 0 ? " OR " : "AND (")
+                    .append(CalendarContract.Instances.CALENDAR_ID).append(" = ").append(calendarId);
+        }
+        if (calendarQuery.length() > 0) {
+            selection += calendarQuery + ")";
+        } else if (calendars.size() > 0) {
+            // Ids were requested but none is valid: do not widen the query to all calendars.
+            return new WritableNativeArray();
         }
 
         selection += ")";
@@ -379,14 +385,16 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
                 CalendarContract.Instances.DURATION
         }, selection, null, null);
 
-        if (cursor.getCount() > 0) {
+        if (cursor != null && cursor.getCount() > 0) {
             cursor.moveToFirst();
             result = serializeEvent(cursor);
         } else {
             result = null;
         }
 
-        cursor.close();
+        if (cursor != null) {
+            cursor.close();
+        }
 
         return result;
     }
@@ -769,12 +777,14 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
                 CalendarContract.Attendees._ID
         });
 
-        while (cursor.moveToNext()) {
+        while (cursor != null && cursor.moveToNext()) {
             long attendeeId = cursor.getLong(0);
             Uri attendeeUri = ContentUris.withAppendedId(CalendarContract.Attendees.CONTENT_URI, attendeeId);
             resolver.delete(attendeeUri, null, null);
         }
-        cursor.close();
+        if (cursor != null) {
+            cursor.close();
+        }
 
         for (int i = 0; i < attendees.size(); i++) {
             ReadableMap attendee = attendees.getMap(i);
@@ -877,16 +887,25 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
     //region Availability
     private WritableNativeArray calendarAllowedAvailabilitiesFromDBString(String dbString) {
         WritableNativeArray availabilitiesStrings = new WritableNativeArray();
+        // The column is written by whichever sync adapter owns the calendar. Some (notably Samsung)
+        // store the constant name ("AVAILABILITY_BUSY") instead of its number, and it can be null.
+        if (dbString == null) return availabilitiesStrings;
         for(String availabilityId: dbString.split(",")) {
-            switch(Integer.parseInt(availabilityId)) {
-                case CalendarContract.Events.AVAILABILITY_BUSY:
+            switch(availabilityId.trim()) {
+                case "0":
+                case "AVAILABILITY_BUSY":
                     availabilitiesStrings.pushString("busy");
                     break;
-                case CalendarContract.Events.AVAILABILITY_FREE:
+                case "1":
+                case "AVAILABILITY_FREE":
                     availabilitiesStrings.pushString("free");
                     break;
-                case CalendarContract.Events.AVAILABILITY_TENTATIVE:
+                case "2":
+                case "AVAILABILITY_TENTATIVE":
                     availabilitiesStrings.pushString("tentative");
+                    break;
+                default:
+                    // unknown values are ignored instead of crashing the app
                     break;
             }
         }
@@ -1095,6 +1114,10 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
     private WritableNativeArray serializeEventCalendars(Cursor cursor) {
         WritableNativeArray results = new WritableNativeArray();
 
+        if (cursor == null) {
+            return results;
+        }
+
         while (cursor.moveToNext()) {
             results.pushMap(serializeEventCalendar(cursor));
         }
@@ -1163,6 +1186,12 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
     // endregion
 
     //region React Native Methods
+    // Work runs on a plain Thread: anything thrown there would kill the app, so reject the promise instead.
+    private void rejectFromThread(Promise promise, String code, Throwable t) {
+        Log.e(TAG, code, t);
+        promise.reject(code, String.valueOf(t.getMessage()), t);
+    }
+
     @ReactMethod
     public void getCalendarPermissions(Promise promise) {
         SharedPreferences sharedPreferences = reactContext.getSharedPreferences(RNC_PREFS, ReactContext.MODE_PRIVATE);
@@ -1198,8 +1227,12 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
                 Thread thread = new Thread(new Runnable(){
                     @Override
                     public void run() {
-                        WritableArray calendars = findEventCalendars();
-                        promise.resolve(calendars);
+                        try {
+                            WritableArray calendars = findEventCalendars();
+                            promise.resolve(calendars);
+                        } catch (Throwable t) {
+                            rejectFromThread(promise, "calendar request error", t);
+                        }
                     }
                 });
                 thread.start();
@@ -1224,8 +1257,8 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
                     try {
                         Integer calendarID = addCalendar(options);
                         promise.resolve(calendarID.toString());
-                    } catch (Exception e) {
-                        promise.reject("save calendar error", e.getMessage());
+                    } catch (Throwable t) {
+                        rejectFromThread(promise, "save calendar error", t);
                     }
                 }
             });
@@ -1250,8 +1283,8 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
                             } else {
                                 promise.reject("add event error", "Unable to save event");
                             }
-                        } catch (ParseException e) {
-                            promise.reject("add event error", e.getMessage());
+                        } catch (Throwable t) {
+                            rejectFromThread(promise, "add event error", t);
                         }
                     }
                 });
@@ -1272,8 +1305,12 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
                 Thread thread = new Thread(new Runnable(){
                     @Override
                     public void run() {
-                        WritableNativeArray results = findEvents(startDate, endDate, calendars, isLite);
-                        promise.resolve(results);
+                        try {
+                            WritableNativeArray results = findEvents(startDate, endDate, calendars, isLite);
+                            promise.resolve(results);
+                        } catch (Throwable t) {
+                            rejectFromThread(promise, "find event error", t);
+                        }
                     }
                 });
                 thread.start();
@@ -1294,8 +1331,12 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
                 Thread thread = new Thread(new Runnable(){
                     @Override
                     public void run() {
-                        WritableMap results = findEventById(eventID);
-                        promise.resolve(results);
+                        try {
+                            WritableMap results = findEventById(eventID);
+                            promise.resolve(results);
+                        } catch (Throwable t) {
+                            rejectFromThread(promise, "find event error", t);
+                        }
                     }
                 });
                 thread.start();
@@ -1316,8 +1357,12 @@ public class CalendarEvents extends ReactContextBaseJavaModule {
                 Thread thread = new Thread(new Runnable(){
                     @Override
                     public void run() {
-                        boolean successful = removeEvent(eventID, options);
-                        promise.resolve(successful);
+                        try {
+                            boolean successful = removeEvent(eventID, options);
+                            promise.resolve(successful);
+                        } catch (Throwable t) {
+                            rejectFromThread(promise, "error removing event", t);
+                        }
                     }
                 });
                 thread.start();
